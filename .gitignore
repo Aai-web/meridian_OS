@@ -17,9 +17,10 @@ catboost_info/
 *.sqlite
 *.sqlite3
 
-# Node / Next.js
+# Node / Next.js / Vercel
 node_modules/
 .next/
+.vercel/
 out/
 dist/
 *.tsbuildinfo
