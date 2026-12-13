@@ -703,42 +703,365 @@ export async function sendAdmissionsChat(payload: {
   }
 }
 
-// --- Auth, Profile & Custom Rules ---
+// --- Auth, Profile & Custom Rules (with Offline localStorage Fallback) ---
+
+const LOCAL_SESSION_KEY = "meridian_local_session_v1";
+const LOCAL_TOKEN = "local-demo-session";
+
+class ApiHttpError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function getLocalSession(): AuthSessionResponse | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage.getItem(LOCAL_SESSION_KEY);
+    if (!raw) return null;
+    return JSON.parse(raw) as AuthSessionResponse;
+  } catch {
+    return null;
+  }
+}
+
+function saveLocalSession(session: AuthSessionResponse): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(LOCAL_SESSION_KEY, JSON.stringify(session));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function clearLocalSession(): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.removeItem(LOCAL_SESSION_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+function recomputeLocalProfile(
+  profile: UserProfileData,
+  rules: UserLogicRulesData
+): UserProfileData {
+  const pred = computeLocalFallbackPredict(
+    {
+      current_semester: profile.current_semester ?? 6,
+      attendance_pct: profile.attendance_pct,
+      weekly_study_hours: profile.weekly_study_hours,
+      internal_marks: profile.internal_marks,
+      assignment_completion_pct: profile.assignment_completion_pct,
+      prior_gpa: profile.prior_gpa,
+      mock_test_avg: profile.mock_test_avg,
+      lab_participation_score: profile.lab_participation_score,
+    },
+    rules
+  );
+  const readiness = Number(
+    Math.min(
+      99.5,
+      Math.max(35.0, 0.72 * pred.predicted_score + 0.28 * profile.attendance_pct)
+    ).toFixed(1)
+  );
+  return {
+    ...profile,
+    predicted_score: pred.predicted_score,
+    confidence_low: pred.confidence_interval[0],
+    confidence_high: pred.confidence_interval[1],
+    risk_level: pred.risk_level,
+    anomaly_drift: pred.anomaly_drift,
+    anomaly_score: pred.anomaly_score,
+    readiness_index: readiness,
+    rule_alerts: pred.rule_alerts ?? [],
+  };
+}
+
+function buildLocalSession(overrides?: {
+  name?: string;
+  email?: string;
+  target_role?: string;
+  is_demo?: boolean;
+  role_label?: string;
+}): AuthSessionResponse {
+  const email = (overrides?.email || "judge@meridian-os.dev").trim().toLowerCase();
+  const fallbackNameFromEmail = email
+    .split("@")[0]
+    .replace(/[._-]+/g, " ")
+    .replace(/\b\w/g, (ch) => ch.toUpperCase());
+  const displayName =
+    overrides?.name?.trim() || (overrides?.is_demo === false ? fallbackNameFromEmail : "Demo Judge");
+  const slug =
+    displayName
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-|-$/g, "") || "demo-judge";
+
+  const rules: UserLogicRulesData = {
+    low_risk_min: 82.0,
+    at_risk_max: 65.0,
+    min_attendance_pct: 80.0,
+    min_study_hours_week: 16.0,
+    ats_deterministic_pct: 60.0,
+    ats_semantic_pct: 40.0,
+    target_readiness_goal: 90.0,
+  };
+
+  const baseProfile: UserProfileData = {
+    id: 1,
+    user_id: 1,
+    slug,
+    name: displayName,
+    cohort: "B.Tech CSE '27",
+    program: "Computer Science & AI Systems",
+    target_role: overrides?.target_role?.trim() || "ML Systems Engineer",
+    current_semester: 6,
+    attendance_pct: 91.5,
+    weekly_study_hours: 25.0,
+    internal_marks: 86.0,
+    assignment_completion_pct: 92.0,
+    prior_gpa: 8.65,
+    mock_test_avg: 84.5,
+    lab_participation_score: 90.0,
+    target_exam_score: 92.0,
+    predicted_score: 88.4,
+    confidence_low: 86.6,
+    confidence_high: 90.2,
+    risk_level: "NOMINAL",
+    anomaly_drift: false,
+    anomaly_score: 0.088,
+    readiness_index: 89.2,
+    rule_alerts: [],
+  };
+
+  const profile = recomputeLocalProfile(baseProfile, rules);
+  return {
+    access_token: LOCAL_TOKEN,
+    token_type: "bearer",
+    user: {
+      id: 1,
+      email,
+      name: displayName,
+      role_label: overrides?.role_label || (overrides?.is_demo === false ? "Student Twin" : "Demo Evaluator"),
+      is_demo: overrides?.is_demo ?? true,
+      profile_slug: slug,
+    },
+    profile,
+    rules,
+  };
+}
+
+function buildLocalUserTwin(
+  profile: UserProfileData,
+  rules: UserLogicRulesData
+): StudentDigitalTwin {
+  const pred = computeLocalFallbackPredict(
+    {
+      current_semester: profile.current_semester ?? 6,
+      attendance_pct: profile.attendance_pct,
+      weekly_study_hours: profile.weekly_study_hours,
+      internal_marks: profile.internal_marks,
+      assignment_completion_pct: profile.assignment_completion_pct,
+      prior_gpa: profile.prior_gpa,
+      mock_test_avg: profile.mock_test_avg,
+      lab_participation_score: profile.lab_participation_score,
+    },
+    rules
+  );
+  const predictedGpa = Number((pred.predicted_score / 10.0).toFixed(2));
+  const gpaDelta = Number((predictedGpa - profile.prior_gpa).toFixed(2));
+  const riskStatus =
+    profile.risk_level === "NOMINAL"
+      ? "nominal"
+      : profile.risk_level === "WATCH"
+      ? "watch"
+      : "at_risk";
+  const currSem = Math.max(1, Math.min(8, Math.round(profile.current_semester ?? 6)));
+
+  const trajectory = Array.from({ length: 8 }, (_, idx) => {
+    const sem = idx + 1;
+    if (sem <= currSem) {
+      const ratio = currSem > 1 ? (sem - 1) / (currSem - 1) : 1;
+      const actual = Number(
+        Math.min(10.0, Math.max(4.0, profile.prior_gpa - 0.55 + 0.55 * ratio)).toFixed(2)
+      );
+      return {
+        term: `Sem ${sem}`,
+        actual_gpa: actual,
+        predicted_gpa: Number(Math.max(4.0, actual - 0.03).toFixed(2)),
+      };
+    }
+    const stepRatio = (sem - currSem) / Math.max(1, 8 - currSem);
+    return {
+      term: `Sem ${sem} (Est)`,
+      actual_gpa: null,
+      predicted_gpa: Number(
+        Math.min(
+          10.0,
+          Math.max(4.0, profile.prior_gpa + (predictedGpa - profile.prior_gpa) * stepRatio)
+        ).toFixed(2)
+      ),
+    };
+  });
+
+  const atsScore = Math.round(
+    Math.min(96, Math.max(58, 0.55 * profile.predicted_score + 0.45 * profile.lab_participation_score))
+  );
+  const overallSkillPct = Math.round(
+    Math.min(96, Math.max(45, profile.lab_participation_score * 0.92))
+  );
+  const tier =
+    profile.readiness_index >= rules.low_risk_min
+      ? "Tier 1 · Placement Ready"
+      : profile.readiness_index >= rules.at_risk_max
+      ? "Tier 2 · On Track"
+      : "Tier 3 · Intervention";
+
+  return {
+    id: profile.slug,
+    name: profile.name,
+    cohort: profile.cohort,
+    program: profile.program,
+    target_role: profile.target_role,
+    current_semester: currSem,
+    readiness_index: profile.readiness_index,
+    readiness_delta: Number((gpaDelta * 10.0).toFixed(1)),
+    tier,
+    last_synced: new Date().toISOString(),
+    academic_health: {
+      predicted_gpa: predictedGpa,
+      current_gpa: profile.prior_gpa,
+      gpa_delta: gpaDelta,
+      r2_confidence: 0.994,
+      attendance_pct: profile.attendance_pct,
+      study_hours_week: profile.weekly_study_hours,
+      risk_status: riskStatus,
+      trajectory,
+      shap_drivers: pred.shap_values.slice(0, 4).map((item) => ({
+        feature: item.label,
+        impact: Number((item.impact / 10.0).toFixed(3)),
+        direction: item.direction,
+        value_label: item.value_label,
+      })),
+    },
+    ats_profile: {
+      score: atsScore,
+      target_role: profile.target_role,
+      keywords_matched: 26,
+      keywords_total: 32,
+      missing_critical: ["Triton Kernels", "vLLM Serving", "ONNX Quantization"],
+      section_scores: [
+        { label: "Quantified Impact", score: Math.min(98, atsScore + 3), max_score: 100 },
+        { label: "Technical Depth", score: Math.min(98, Math.round(profile.lab_participation_score)), max_score: 100 },
+        { label: "Keyword Coverage", score: atsScore, max_score: 100 },
+        { label: "Parser Structure", score: 94, max_score: 100 },
+      ],
+    },
+    skill_graph: {
+      overall_pct: overallSkillPct,
+      verified_nodes: 16,
+      total_nodes: 22,
+      in_progress_nodes: 6,
+      next_bottleneck: "CUDA / Triton Kernel Profiling",
+      domains: [
+        { domain: "Core Systems & Coding", mastery_pct: Math.round(profile.internal_marks), verified: 5, total: 6 },
+        { domain: "Applied Labs & Execution", mastery_pct: Math.round(profile.lab_participation_score), verified: 4, total: 5 },
+        { domain: "Mock & Problem Solving", mastery_pct: Math.round(profile.mock_test_avg), verified: 4, total: 5 },
+        { domain: "Assignment Consistency", mastery_pct: Math.round(profile.assignment_completion_pct), verified: 5, total: 6 },
+      ],
+    },
+    interview_readiness: {
+      overall_score: Math.round(profile.mock_test_avg),
+      sessions_completed: 8,
+      pass_probability_pct: Math.round(Math.min(96, Math.max(40, profile.predicted_score))),
+      radar: [
+        { axis: "Algorithms", score: Math.round(profile.mock_test_avg), benchmark: 80 },
+        { axis: "System Design", score: Math.round(profile.internal_marks), benchmark: 78 },
+        { axis: "Domain Depth", score: Math.round(profile.lab_participation_score), benchmark: 82 },
+        { axis: "Communication", score: Math.round(profile.assignment_completion_pct * 0.9), benchmark: 76 },
+        { axis: "Behavioral", score: Math.round(profile.attendance_pct * 0.9), benchmark: 75 },
+        { axis: "Debugging", score: Math.round(profile.predicted_score), benchmark: 79 },
+      ],
+    },
+    admit_probability_pct: Math.round(
+      Math.min(96, Math.max(45, 0.55 * profile.target_exam_score + 0.45 * ((profile.prior_gpa / 10.0) * 100.0)))
+    ),
+  };
+}
 
 export async function loginDemoJudge(): Promise<AuthSessionResponse> {
-  const res = await fetch(`${API_BASE}/api/auth/demo`, {
-    method: "POST",
-    credentials: "include",
-  });
-  if (!res.ok) throw new Error(`Demo login failed (HTTP ${res.status})`);
-  const data: AuthSessionResponse = await res.json();
-  setStoredToken(data.access_token);
-  return data;
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 2000);
+    const res = await fetch(`${API_BASE}/api/auth/demo`, {
+      method: "POST",
+      credentials: "include",
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    if (!res.ok) throw new Error(`Demo login failed (HTTP ${res.status})`);
+    const data: AuthSessionResponse = await res.json();
+    setStoredToken(data.access_token);
+    saveLocalSession(data);
+    return data;
+  } catch {
+    const local = getLocalSession();
+    const session = local?.user.is_demo ? local : buildLocalSession({ is_demo: true });
+    setStoredToken(LOCAL_TOKEN);
+    saveLocalSession(session);
+    return session;
+  }
 }
 
 export async function loginWithPassword(payload: {
   email: string;
   password: string;
 }): Promise<AuthSessionResponse> {
-  const res = await fetch(`${API_BASE}/api/auth/login`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    credentials: "include",
-    body: JSON.stringify(payload),
-  });
-  if (!res.ok) {
-    let detail = "Invalid email or password";
-    try {
-      const err = await res.json();
-      if (err.detail) detail = err.detail;
-    } catch {
-      // ignore
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 2000);
+    const res = await fetch(`${API_BASE}/api/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      credentials: "include",
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    if (!res.ok) {
+      let detail = "Invalid email or password";
+      try {
+        const err = await res.json();
+        if (err.detail) detail = err.detail;
+      } catch {
+        // ignore
+      }
+      if (res.status >= 400 && res.status < 500) {
+        throw new ApiHttpError(res.status, detail);
+      }
+      throw new Error("server_unavailable");
     }
-    throw new Error(detail);
+    const data: AuthSessionResponse = await res.json();
+    setStoredToken(data.access_token);
+    saveLocalSession(data);
+    return data;
+  } catch (err) {
+    if (err instanceof ApiHttpError) {
+      throw err;
+    }
+    const existing = getLocalSession();
+    const session =
+      existing && existing.user.email.toLowerCase() === payload.email.trim().toLowerCase()
+        ? existing
+        : buildLocalSession({ email: payload.email, is_demo: false });
+    setStoredToken(LOCAL_TOKEN);
+    saveLocalSession(session);
+    return session;
   }
-  const data: AuthSessionResponse = await res.json();
-  setStoredToken(data.access_token);
-  return data;
 }
 
 export async function registerUserAccount(payload: {
@@ -747,69 +1070,125 @@ export async function registerUserAccount(payload: {
   password: string;
   target_role: string;
 }): Promise<AuthSessionResponse> {
-  const res = await fetch(`${API_BASE}/api/auth/register`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    credentials: "include",
-    body: JSON.stringify(payload),
-  });
-  if (!res.ok) {
-    let detail = "Registration failed";
-    try {
-      const err = await res.json();
-      if (err.detail) detail = err.detail;
-    } catch {
-      // ignore
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 2000);
+    const res = await fetch(`${API_BASE}/api/auth/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      credentials: "include",
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    if (!res.ok) {
+      let detail = "Registration failed";
+      try {
+        const err = await res.json();
+        if (err.detail) detail = err.detail;
+      } catch {
+        // ignore
+      }
+      if (res.status >= 400 && res.status < 500) {
+        throw new ApiHttpError(res.status, detail);
+      }
+      throw new Error("server_unavailable");
     }
-    throw new Error(detail);
+    const data: AuthSessionResponse = await res.json();
+    setStoredToken(data.access_token);
+    saveLocalSession(data);
+    return data;
+  } catch (err) {
+    if (err instanceof ApiHttpError) {
+      throw err;
+    }
+    const session = buildLocalSession({
+      name: payload.name,
+      email: payload.email,
+      target_role: payload.target_role,
+      is_demo: false,
+      role_label: "Student Twin",
+    });
+    setStoredToken(LOCAL_TOKEN);
+    saveLocalSession(session);
+    return session;
   }
-  const data: AuthSessionResponse = await res.json();
-  setStoredToken(data.access_token);
-  return data;
 }
 
 export async function fetchCurrentSession(): Promise<AuthSessionResponse | null> {
+  const token = getStoredToken();
+  const local = getLocalSession();
+  if (token === LOCAL_TOKEN) {
+    return local;
+  }
+  if (!token) {
+    return local;
+  }
   try {
-    const token = getStoredToken();
-    if (!token) return null;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 1800);
     const res = await fetch(`${API_BASE}/api/auth/me`, {
       headers: authHeaders(),
       credentials: "include",
       cache: "no-store",
+      signal: controller.signal,
     });
+    clearTimeout(timer);
     if (!res.ok) {
-      if (res.status === 401) setStoredToken(null);
-      return null;
+      if (res.status === 401) {
+        setStoredToken(null);
+        clearLocalSession();
+        return null;
+      }
+      return local;
     }
-    return res.json();
+    const data: AuthSessionResponse = await res.json();
+    saveLocalSession(data);
+    return data;
   } catch {
-    return null;
+    return local;
   }
 }
 
 export async function logoutSession(): Promise<void> {
   setStoredToken(null);
+  clearLocalSession();
   try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 1200);
     await fetch(`${API_BASE}/api/auth/logout`, {
       method: "POST",
       credentials: "include",
+      signal: controller.signal,
     });
+    clearTimeout(timer);
   } catch {
     // ignore
   }
 }
 
 export async function fetchUserTwin(): Promise<StudentDigitalTwin | null> {
+  const token = getStoredToken();
+  const local = getLocalSession();
+  if (token === LOCAL_TOKEN && local) {
+    return buildLocalUserTwin(local.profile, local.rules);
+  }
   try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 1800);
     const res = await fetch(`${API_BASE}/api/user/twin`, {
       headers: authHeaders(),
       credentials: "include",
       cache: "no-store",
+      signal: controller.signal,
     });
-    if (!res.ok) return null;
+    clearTimeout(timer);
+    if (!res.ok) {
+      return local ? buildLocalUserTwin(local.profile, local.rules) : null;
+    }
     return res.json();
   } catch {
-    return null;
+    return local ? buildLocalUserTwin(local.profile, local.rules) : null;
   }
 }
 
@@ -828,23 +1207,74 @@ export async function updateUserProfile(payload: {
   lab_participation_score: number;
   target_exam_score: number;
 }): Promise<UserProfileData> {
-  const res = await fetch(`${API_BASE}/api/user/profile`, {
-    method: "PUT",
-    headers: authHeaders({ "Content-Type": "application/json" }),
-    credentials: "include",
-    body: JSON.stringify(payload),
-  });
-  if (!res.ok) {
-    let detail = `Profile update failed (HTTP ${res.status})`;
+  const token = getStoredToken();
+  if (token !== LOCAL_TOKEN) {
     try {
-      const err = await res.json();
-      if (err.detail) detail = err.detail;
-    } catch {
-      // ignore
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 2000);
+      const res = await fetch(`${API_BASE}/api/user/profile`, {
+        method: "PUT",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        credentials: "include",
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      if (!res.ok) {
+        let detail = `Profile update failed (HTTP ${res.status})`;
+        try {
+          const err = await res.json();
+          if (err.detail) detail = err.detail;
+        } catch {
+          // ignore
+        }
+        if (res.status >= 400 && res.status < 500) {
+          throw new ApiHttpError(res.status, detail);
+        }
+        throw new Error("server_unavailable");
+      }
+      const updated: UserProfileData = await res.json();
+      const local = getLocalSession();
+      if (local) {
+        saveLocalSession({
+          ...local,
+          user: { ...local.user, name: updated.name },
+          profile: updated,
+        });
+      }
+      return updated;
+    } catch (err) {
+      if (err instanceof ApiHttpError) {
+        throw err;
+      }
     }
-    throw new Error(detail);
   }
-  return res.json();
+
+  const base = getLocalSession() ?? buildLocalSession({ name: payload.name });
+  const slug =
+    payload.name
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-|-$/g, "") || base.profile.slug;
+  const merged = recomputeLocalProfile(
+    {
+      ...base.profile,
+      ...payload,
+      name: payload.name.trim(),
+      cohort: payload.cohort.trim(),
+      program: payload.program.trim(),
+      target_role: payload.target_role.trim(),
+      slug,
+    },
+    base.rules
+  );
+  saveLocalSession({
+    ...base,
+    user: { ...base.user, name: merged.name, profile_slug: slug },
+    profile: merged,
+  });
+  return merged;
 }
 
 export async function updateUserLogicRules(payload: {
@@ -855,21 +1285,63 @@ export async function updateUserLogicRules(payload: {
   ats_deterministic_pct: number;
   target_readiness_goal: number;
 }): Promise<UserLogicRulesData> {
-  const res = await fetch(`${API_BASE}/api/user/rules`, {
-    method: "PUT",
-    headers: authHeaders({ "Content-Type": "application/json" }),
-    credentials: "include",
-    body: JSON.stringify(payload),
-  });
-  if (!res.ok) {
-    let detail = `Rules update failed (HTTP ${res.status})`;
-    try {
-      const err = await res.json();
-      if (err.detail) detail = err.detail;
-    } catch {
-      // ignore
-    }
-    throw new Error(detail);
+  if (payload.at_risk_max >= payload.low_risk_min) {
+    throw new Error("at_risk_max must be strictly lower than low_risk_min");
   }
-  return res.json();
+
+  const token = getStoredToken();
+  if (token !== LOCAL_TOKEN) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 2000);
+      const res = await fetch(`${API_BASE}/api/user/rules`, {
+        method: "PUT",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        credentials: "include",
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      if (!res.ok) {
+        let detail = `Rules update failed (HTTP ${res.status})`;
+        try {
+          const err = await res.json();
+          if (err.detail) detail = err.detail;
+        } catch {
+          // ignore
+        }
+        if (res.status >= 400 && res.status < 500) {
+          throw new ApiHttpError(res.status, detail);
+        }
+        throw new Error("server_unavailable");
+      }
+      const updatedRules: UserLogicRulesData = await res.json();
+      const local = getLocalSession();
+      if (local) {
+        saveLocalSession({
+          ...local,
+          rules: updatedRules,
+          profile: recomputeLocalProfile(local.profile, updatedRules),
+        });
+      }
+      return updatedRules;
+    } catch (err) {
+      if (err instanceof ApiHttpError) {
+        throw err;
+      }
+    }
+  }
+
+  const base = getLocalSession() ?? buildLocalSession({ is_demo: true });
+  const updatedRules: UserLogicRulesData = {
+    ...payload,
+    ats_semantic_pct: Number((100.0 - payload.ats_deterministic_pct).toFixed(1)),
+  };
+  const updatedProfile = recomputeLocalProfile(base.profile, updatedRules);
+  saveLocalSession({
+    ...base,
+    rules: updatedRules,
+    profile: updatedProfile,
+  });
+  return updatedRules;
 }

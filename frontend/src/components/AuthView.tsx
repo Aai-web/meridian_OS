@@ -227,12 +227,12 @@ export function AuthView({ initialMode = "login" }: { initialMode?: "login" | "r
         <div className="flex items-center justify-center gap-4 text-[11px] text-muted">
           <span className="flex items-center gap-1">
             <CheckCircle2 className="h-3 w-3 text-emerald" />
-            JWT + HttpOnly Cookie
+            JWT + Local Fallback
           </span>
           <span>·</span>
           <span>PBKDF2-SHA256</span>
           <span>·</span>
-          <span>SQLAlchemy Persisted</span>
+          <span>Auto Demo Twin</span>
         </div>
       </div>
 

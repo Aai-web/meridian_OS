@@ -221,13 +221,14 @@ export function MeridianProvider({ children }: { children: React.ReactNode }) {
       if (session) {
         setUserProfile(session.profile);
       }
-      if (activeStudentId === "my-twin") {
-        const twin = await fetchUserTwin();
-        if (twin) setActiveTwin(twin);
+      const twin = await fetchUserTwin();
+      if (twin) {
+        setActiveStudentIdState("my-twin");
+        setActiveTwin(twin);
       }
       return updatedRules;
     },
-    [activeStudentId]
+    []
   );
 
   const triggerDiagnostic = useCallback(() => {
