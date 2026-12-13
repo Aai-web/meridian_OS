@@ -1,0 +1,11 @@
+{
+  "name": "meridian-os",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Meridian OS — AI-Powered Education & Career Intelligence Platform",
+  "scripts": {
+    "dev:frontend": "npm --prefix frontend run dev",
+    "build:frontend": "npm --prefix frontend run build",
+    "lint:frontend": "npm --prefix frontend run lint"
+  }
+}
